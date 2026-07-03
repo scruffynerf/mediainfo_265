@@ -1,3 +1,4 @@
+```
 mediainfo_265.py
 
 Print a full mediainfo dump with a compact x265 re-encode summary spliced in
@@ -28,11 +29,15 @@ Encoded_Library_Settings field and summarizes them in plain terms:
               correct encoder version.
 
 Usage:
+
     mediainfo_265 file.mp4 [file2.mkv ...]
+
     mediainfo_265 --summary file.mp4 [file2.mkv ...]   # MI_x265-only output
+
     mediainfo_265 --tag file.mp4 [file2.mkv ...]       # filename-tag output
 
 Filename tag:
+
     --tag prints a compact "(codec bitrate speed quality depth)" string
     meant to be pasted straight into a filename, e.g.:
 
@@ -42,6 +47,7 @@ Filename tag:
 
 Needs:
     mediainfo CLI
+
     brew install mediainfo   (or apt/dnf install mediainfo)
 
 Preset signatures are based on the x265 4.x table. On much older x265 builds,
@@ -52,3 +58,5 @@ Standalone install (no "python3 script.py" needed):
     chmod +x mediainfo_265.py
     mv mediainfo_265.py ~/.local/bin/mediainfo_265   # or any dir on your PATH
     mediainfo_265 file.mkv
+
+```
