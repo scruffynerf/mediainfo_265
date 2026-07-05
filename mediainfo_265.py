@@ -1,33 +1,44 @@
 #!/usr/bin/env python3
 """
-mediainfo_265.py
+mediainfo_265
 
-Print a full mediainfo dump with a compact x265 re-encode summary spliced in
+Print a full mediainfo dump with a compact re-encode summary spliced in
 as its own aligned section above the "Writing library" settings wall.
 
-This is a Python port of the zsh functions `mediainfo_x265` / `MI_x265`.
-The summary logic (`summarize()`) plays the role of `MI_x265`; the full-dump
-splicing (`splice_dump()`) plays the role of `mediainfo_x265`. It does not
-reimplement mediainfo itself -- it just shells out to the `mediainfo` CLI
-and post-processes its output, same as the original.
+Originally x265/HEVC-only, this now recognizes three encoder families:
 
-MI_x265 / summarize() reads an x265 encode's real settings from mediainfo's
-Encoded_Library_Settings field and summarizes them in plain terms:
+    x265 (HEVC) -- full preset fingerprint, as before
+    x264 (AVC)  -- full preset fingerprint, same technique, different table
+    AV1         -- AV1 encoders (SVT-AV1, libaom, rav1e, ...) generally don't
+                   embed a settings string the way x264/x265 do, so there's
+                   no preset table for it. Whatever mediainfo does expose
+                   (encoder name/version, bitrate, depth, and a best-effort
+                   rate-control read if a settings string happens to exist)
+                   is still surfaced instead of just saying "unknown".
 
-    Speed   : preset fingerprinted from x265 params
+Any other/unrecognized encoder falls back the same way AV1 does: show
+whatever real info is available rather than a blank "unknown".
+
+This is a Python port of the original zsh functions `mediainfo_x265` /
+`MI_x265`. The summary logic (`summarize()`) plays the role of `MI_x265`;
+the full-dump splicing (`splice_dump()`) plays the role of `mediainfo_x265`.
+It does not reimplement mediainfo itself -- it just shells out to the
+`mediainfo` CLI and post-processes its output, same as the original.
+
+summarize() reads an encode's real settings (when available) from
+mediainfo's Encoded_Library_Settings field and reports:
+
+    Speed   : preset fingerprinted from encoder params (x265/x264 only)
               The preset name is not stored, so it is inferred from settings.
 
     Quality : rate-control mode plus CRF / QP / bitrate
-              Mode is shown first so CRF/QP/ABR is interpreted correctly.
 
-    Tune    : grain / psnr-ssim / none
-              Grain detection is anchored on rc-grain, not just psy-rd.
+    Tune    : grain / psnr-ssim / none (x265 only -- x264/AV1 don't expose
+              an equivalent tune the same way)
 
     Depth   : 8 / 10 / 12-bit
 
-    Encoder : x265 build tag
-              Printed so the preset fingerprint can be judged against the
-              correct encoder version.
+    Encoder : library/build tag, e.g. "x265 core 168" or "SVT-AV1 v1.7.0"
 
 Usage:
     mediainfo_265 file.mp4 [file2.mkv ...]
@@ -35,24 +46,32 @@ Usage:
     mediainfo_265 --tag file.mp4 [file2.mkv ...]       # filename-tag output
 
 Filename tag:
-    --tag prints a compact "(codec bitrate speed quality depth)" string
-    meant to be pasted straight into a filename, e.g.:
+    --tag prints a compact "(codec bitrate ...)" string meant to be pasted
+    straight into a filename, e.g.:
 
         (h265 12.34 slow CRF22 10bit)
+        (h264 8.10 medium CRF20.0 8bit)
+        (av1 4.50 SVT-AV1 10bit)          # no preset table for AV1
+        (h265 12.34 10bit)                # HEVC but settings were stripped
 
-    replacing a manually-typed "(h265 12.34)".
+    It always includes whatever real info is available (codec, bitrate,
+    preset + quality when fingerprintable, encoder name otherwise, depth)
+    rather than falling back to a blank "unknown".
 
 Needs:
     mediainfo CLI
     brew install mediainfo   (or apt/dnf install mediainfo)
 
-Preset signatures are based on the x265 4.x table. On much older x265 builds,
-the core preset spine usually still holds, especially rd/subme/me, but some
-peripheral defaults may drift. That is why the encoder tag is printed.
+Preset signatures are best-effort fingerprints based on documented x265 4.x
+and x264 preset defaults. Older/newer encoder builds may drift on
+peripheral settings -- the match-confidence note (perfect/strong/weak/
+custom) reflects how many discriminating fields were actually available
+and agreed, and the encoder build tag is always printed so you can judge
+the fingerprint against the right version.
 
 Standalone install (no "python3 script.py" needed):
-    chmod +x mediainfo_265.py
-    mv mediainfo_265.py ~/.local/bin/mediainfo_265   # or any dir on your PATH
+    chmod +x mediainfo_265
+    mv mediainfo_265 ~/.local/bin/mediainfo_265   # or any dir on your PATH
     mediainfo_265 file.mkv
 """
 
@@ -62,7 +81,8 @@ import argparse
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 # ── ANSI colors ────────────────────────────────────────────────────────────
 GREEN = "\x1b[32m"
@@ -71,11 +91,27 @@ AMBER = "\x1b[38;5;208m"
 LBLUE = "\x1b[94m"
 RESET = "\x1b[0m"
 
-# ── preset fingerprint table (x265 4.x) ────────────────────────────────────
-# fields, in order: ctu rd subme me ref rc-lookahead rect amp merange
-LABEL = ["ctu", "rd", "subme", "me", "ref", "rc-lookahead", "rect", "amp", "merange"]
+Transform = Optional[Callable[[str], str]]
 
-PRESET: dict[str, list[str]] = {
+
+def onoff_to_bit(val: str) -> str:
+    return "0" if val == "off" else "1"
+
+
+# ── x265 preset fingerprint table (x265 4.x) ────────────────────────────────
+# fields, in order: ctu rd subme me ref rc-lookahead rect amp merange
+X265_FIELDS: list[tuple[str, Transform, str]] = [
+    ("ctu", None, "ctu"),
+    ("rd", None, "rd"),
+    ("subme", None, "subme"),
+    ("me", None, "me"),
+    ("ref", None, "ref"),
+    ("rc-lookahead", None, "rc-lookahead"),
+    ("rect", onoff_to_bit, "rect"),
+    ("amp", onoff_to_bit, "amp"),
+    ("merange", None, "merange"),
+]
+X265_PRESET: dict[str, list[str]] = {
     "ultrafast": "32 2 0 0 1 5 0 0 57".split(),
     "superfast": "32 2 1 1 1 10 0 0 57".split(),
     "veryfast":  "64 2 1 1 2 15 0 0 57".split(),
@@ -87,30 +123,77 @@ PRESET: dict[str, list[str]] = {
     "veryslow":  "64 6 4 3 5 40 1 1 57".split(),  # tie w/ slower -- split by limit-tu below
     "placebo":   "64 6 5 3 5 60 1 1 92".split(),
 }
-ORDER = ["ultrafast", "superfast", "veryfast", "faster", "fast",
-         "medium", "slow", "slower", "veryslow", "placebo"]
+X265_ORDER = ["ultrafast", "superfast", "veryfast", "faster", "fast",
+              "medium", "slow", "slower", "veryslow", "placebo"]
+
+
+def x265_tiebreak(pset: str, P: dict[str, str]) -> str:
+    # slower vs veryslow share a signature on the 9 discriminators --
+    # split on limit-tu / limit-modes
+    if pset not in ("slower", "veryslow"):
+        return pset
+    if P.get("limit-tu", "0") == "0" and P.get("limit-modes") == "off":
+        return "veryslow"
+    return "slower"
+
+
+# ── x264 preset fingerprint table ───────────────────────────────────────────
+# fields, in order: ref subme me trellis 8x8dct mixed_ref weightp rc_lookahead
+# Defaults are the well-documented x264 preset spine. x264's dump uses
+# underscore keys (rc_lookahead, mixed_ref) unlike x265's hyphenated ones.
+X264_FIELDS: list[tuple[str, Transform, str]] = [
+    ("ref", None, "ref"),
+    ("subme", None, "subme"),
+    ("me", None, "me"),
+    ("trellis", None, "trellis"),
+    ("8x8dct", None, "8x8dct"),
+    ("mixed_ref", None, "mixed_ref"),
+    ("weightp", None, "weightp"),
+    ("rc_lookahead", None, "rc-lookahead"),
+]
+X264_PRESET: dict[str, list[str]] = {
+    "ultrafast": "1 0 dia 0 0 0 0 0".split(),
+    "superfast": "1 1 dia 0 1 0 0 0".split(),
+    "veryfast":  "1 2 dia 0 1 0 1 10".split(),
+    "faster":    "2 4 hex 0 1 1 1 20".split(),
+    "fast":      "2 6 hex 1 1 1 1 30".split(),
+    "medium":    "3 7 hex 1 1 1 2 40".split(),
+    "slow":      "5 8 hex 1 1 1 2 50".split(),
+    "slower":    "8 9 umh 2 1 1 2 60".split(),
+    "veryslow":  "16 10 umh 2 1 1 2 60".split(),
+    "placebo":   "16 11 tesa 2 1 1 2 60".split(),
+}
+X264_ORDER = X265_ORDER  # same preset names
+
+
+@dataclass
+class FingerprintResult:
+    preset: str
+    note: str          # colored match-confidence note
+    matched: bool       # True if a compatible preset was found (not "custom")
 
 
 @dataclass
 class Summary:
-    speed: str = ""             # colored, human-readable ("slow  •  strong match • 8/9")
-    speed_short: str = ""       # bare preset name for filenames ("slow")
-    quality: str = ""           # "CRF 22 (multi-pass)"
-    quality_short: str = ""     # "CRF22" for filenames
+    family: str = "other"        # "x265" | "x264" | "av1" | "other"
+    fingerprinted: bool = False  # True only if preset fingerprinting ran (x265/x264)
+    speed: str = ""              # colored, human-readable ("slow  •  strong match • 8/9")
+    speed_short: str = ""        # bare preset name for filenames ("slow")
+    quality: str = ""            # "CRF 22 (multi-pass)"
+    quality_short: str = ""      # "CRF22" for filenames
     tune: str = ""
-    depth: str = ""             # "10-bit"
-    depth_short: str = ""       # "10bit" for filenames
-    encoder: str = ""
-    format: str = ""            # e.g. "HEVC", "AVC"
-    bitrate_mbps: str = ""      # e.g. "12.34", or "" if unknown
-    has_settings: bool = False
-    looks_like_hevc: bool = False
-    looks_like_x265: bool = False
+    depth: str = ""              # "10-bit"
+    depth_short: str = ""        # "10bit" for filenames
+    encoder: str = ""            # raw Encoded_Library string
+    format: str = ""             # e.g. "HEVC", "AVC", "AV1"
+    bitrate_mbps: str = ""       # e.g. "12.34", or "" if unknown
+    has_settings: bool = False   # Encoded_Library_Settings was non-empty
+    settings_recognized: bool = False  # settings string belonged to a family we parse
 
 
 def check_mediainfo() -> None:
     if shutil.which("mediainfo") is None:
-        print("mediainfo_x265: mediainfo not found -- install with:  brew install mediainfo",
+        print("mediainfo_265: mediainfo not found -- install with:  brew install mediainfo",
               file=sys.stderr)
         sys.exit(1)
 
@@ -136,7 +219,7 @@ def mi_full_dump(path: str) -> list[str]:
 def get_bitrate_mbps(path: str) -> str:
     """Video-track bitrate in Mbps, formatted to 2 decimals. Falls back to
     the overall (General) bitrate if the video track doesn't report one
-    (happens with some VFR / muxed streams)."""
+    (happens with some VFR / muxed streams, common on AV1 files)."""
     raw = mi_field(path, "BitRate", track="Video")
     if not raw:
         raw = mi_field(path, "BitRate", track="General")
@@ -146,7 +229,9 @@ def get_bitrate_mbps(path: str) -> str:
 
 
 def parse_settings(sett: str) -> dict[str, str]:
-    """Parse the ' / '-joined Encoded_Library_Settings string into a dict."""
+    """Parse the ' / '-joined Encoded_Library_Settings string into a dict.
+    Works for both x265-style bare flags ('rect', 'no-amp') and x264-style
+    key=value-only flags ('mixed_ref=1')."""
     P: dict[str, str] = {}
     for tok in sett.split(" / "):
         tok = tok.strip()
@@ -164,40 +249,36 @@ def parse_settings(sett: str) -> dict[str, str]:
     return P
 
 
-def fingerprint(P: dict[str, str]) -> tuple[str, str]:
-    """Return (preset_name, colored_match_note) from the parsed settings dict."""
-
-    def bit_or_q(key: str) -> str:
-        if key in P:
-            return "0" if P[key] == "off" else "1"
+def get_field(P: dict[str, str], key: str, transform: Transform) -> str:
+    if key not in P:
         return "?"
+    return transform(P[key]) if transform else P[key]
 
-    rect_b = bit_or_q("rect")
-    amp_b = bit_or_q("amp")
 
-    fsig = [
-        P.get("ctu", "?"),
-        P.get("rd", "?"),
-        P.get("subme", "?"),
-        P.get("me", "?"),
-        P.get("ref", "?"),
-        P.get("rc-lookahead", "?"),
-        rect_b,
-        amp_b,
-        P.get("merange", "?"),
-    ]
-
+def fingerprint_generic(
+    P: dict[str, str],
+    fields: list[tuple[str, Transform, str]],
+    preset_table: dict[str, list[str]],
+    order: list[str],
+    tiebreak: Optional[Callable[[str, dict[str, str]], str]] = None,
+) -> FingerprintResult:
+    """Best-effort preset match against a family's discriminator table.
+    Presence-aware: a field that never appeared in the settings string is
+    '?' and never counts as a conflict -- absence isn't a deviation, it's
+    just something we couldn't check."""
+    n = len(fields)
+    fsig = [get_field(P, k, t) for k, t, _ in fields]
     present = sum(1 for v in fsig if v != "?")
 
     compatible: list[str] = []
     best = ""
     bestscore = -1
 
-    for name in ORDER:
-        psig = PRESET[name]
+    for name in order:
+        psig = preset_table[name]
         score = 0
         ok = True
-        for i in range(9):
+        for i in range(n):
             if fsig[i] == "?":
                 continue
             elif fsig[i] == psig[i]:
@@ -212,37 +293,35 @@ def fingerprint(P: dict[str, str]) -> tuple[str, str]:
 
     if compatible:
         pset = compatible[0]
-        # slower vs veryslow share a signature on the 9 discriminators --
-        # split on limit-tu / limit-modes
-        if pset in ("slower", "veryslow"):
-            if P.get("limit-tu", "0") == "0" and P.get("limit-modes") == "off":
-                pset = "veryslow"
-            else:
-                pset = "slower"
+        if tiebreak:
+            pset = tiebreak(pset, P)
 
-        if present == 9:
+        ratio = present / n if n else 0
+        if present == n:
             mlabel, mcolor = "perfect match", GREEN
-        elif present >= 7:
+        elif ratio >= 0.75:
             mlabel, mcolor = "strong match", YELLOW
         else:
             mlabel, mcolor = "weak match", AMBER
 
-        pnote = f"{mcolor}{mlabel}{RESET} \u2022 {present}/9"
-    else:
-        pset = best
-        psig = PRESET[best]
-        devs = [
-            f"{LABEL[i]}={fsig[i]}"
-            for i in range(9)
-            if fsig[i] != "?" and fsig[i] != psig[i]
-        ]
-        pnote = f"{LBLUE}custom{RESET} \u2022 {bestscore}/9 \u2022 nearest {best} \u2022 overrides: {', '.join(devs)}"
+        note = f"{mcolor}{mlabel}{RESET} \u2022 {present}/{n}"
+        return FingerprintResult(preset=pset, note=note, matched=True)
 
-    return pset, pnote
+    psig = preset_table[best]
+    devs = [
+        f"{fields[i][2]}={fsig[i]}"
+        for i in range(n)
+        if fsig[i] != "?" and fsig[i] != psig[i]
+    ]
+    note = f"{LBLUE}custom{RESET} \u2022 {bestscore}/{n} \u2022 nearest {best} \u2022 overrides: {', '.join(devs)}"
+    return FingerprintResult(preset=best, note=note, matched=False)
 
 
 def rate_control(P: dict[str, str]) -> tuple[str, str]:
-    """Return (human quality line, filename-safe short form)."""
+    """Return (human quality line, filename-safe short form). Key names
+    (rc/crf/qp/bitrate) are shared between x264 and x265's settings strings,
+    so this works unmodified for either family, and is tried as a
+    best-effort fallback for anything else that happens to expose one."""
     rc = P.get("rc", "?")
     multi = P.get("stats-read") == "2" or P.get("stats-write") == "1"
 
@@ -255,6 +334,8 @@ def rate_control(P: dict[str, str]) -> tuple[str, str]:
     elif rc == "cqp":
         val = P.get("qp", "?")
         qline, qshort = f"CQP {val}", f"CQP{val}"
+    elif rc == "?":
+        return "", ""
     else:
         qline, qshort = f"rc={rc}", f"rc{rc}"
 
@@ -266,6 +347,9 @@ def rate_control(P: dict[str, str]) -> tuple[str, str]:
 
 
 def tune_line(P: dict[str, str]) -> str:
+    """x265-specific tune detection (grain / psnr-ssim). x264 and AV1 don't
+    expose an equivalent signal the same way, so this is only meaningful
+    for the x265 family."""
     if P.get("rc-grain") == "on":
         return "grain"
     if P.get("aq-mode") == "0" and P.get("cutree") == "off" and P.get("psy-rdoq") == "10.00":
@@ -282,83 +366,137 @@ def depth_forms(depth: str) -> tuple[str, str]:
     return "?", "?bit"
 
 
+def detect_family(fmt: str, lib: str) -> str:
+    """Classify the stream's encoder family from Format + Encoded_Library.
+    Only x265/x264 get preset fingerprinting; everything else (AV1 and
+    anything unrecognized) is reported with whatever raw info is available."""
+    fmt_up = fmt.strip().upper()
+    lib_low = lib.lower()
+
+    if fmt_up in ("HEVC", "H.265", "H265") and "x265" in lib_low:
+        return "x265"
+    if fmt_up in ("AVC", "H.264", "H264") and "x264" in lib_low:
+        return "x264"
+    if fmt_up in ("AV1",):
+        return "av1"
+    return "other"
+
+
+def short_encoder(lib: str) -> str:
+    """Compact, filename-safe encoder label, e.g. 'SVT-AV1 v1.7.0.0' -> 'SVT-AV1'."""
+    if not lib:
+        return ""
+    return lib.split()[0]
+
+
 def summarize(path: str) -> Summary:
-    """Equivalent of MI_x265 for a single file: gather + compute the summary fields."""
+    """Gather mediainfo fields for a file and, where possible, fingerprint
+    the encoder preset. Always fills in whatever real info is available
+    (bitrate, encoder name, depth, best-effort quality) even when a full
+    preset match isn't possible."""
     lib = mi_field(path, "Encoded_Library")
     sett = mi_field(path, "Encoded_Library_Settings")
     depth = mi_field(path, "BitDepth")
     fmt = mi_field(path, "Format")
     bitrate = get_bitrate_mbps(path)
-
-    looks_like_hevc = fmt.strip().upper() in ("HEVC", "H.265", "H265")
-    looks_like_x265 = "x265" in lib.lower() if lib else False
-
-    if not sett:
-        return Summary(
-            encoder=lib,
-            format=fmt,
-            bitrate_mbps=bitrate,
-            has_settings=False,
-            looks_like_hevc=looks_like_hevc,
-            looks_like_x265=looks_like_x265,
-        )
-
-    P = parse_settings(sett)
-    pset, pnote = fingerprint(P)
-    qline, qshort = rate_control(P)
-    tune = tune_line(P)
     dstr, dshort = depth_forms(depth)
 
-    return Summary(
-        speed=f"{pset}  \u2022  {pnote}",
-        speed_short=pset,
-        quality=qline,
-        quality_short=qshort,
-        tune=tune,
-        depth=dstr,
-        depth_short=dshort,
+    family = detect_family(fmt, lib)
+
+    s = Summary(
+        family=family,
         encoder=lib,
         format=fmt,
         bitrate_mbps=bitrate,
-        has_settings=True,
-        looks_like_hevc=looks_like_hevc,
-        looks_like_x265=True,
+        depth=dstr,
+        depth_short=dshort,
+        has_settings=bool(sett),
     )
+
+    if not sett:
+        return s
+
+    P = parse_settings(sett)
+
+    if family == "x265":
+        fp = fingerprint_generic(P, X265_FIELDS, X265_PRESET, X265_ORDER, x265_tiebreak)
+        qline, qshort = rate_control(P)
+        s.settings_recognized = True
+        s.fingerprinted = True
+        s.speed = f"{fp.preset}  \u2022  {fp.note}"
+        s.speed_short = fp.preset
+        s.quality, s.quality_short = qline, qshort
+        s.tune = tune_line(P)
+        return s
+
+    if family == "x264":
+        fp = fingerprint_generic(P, X264_FIELDS, X264_PRESET, X264_ORDER)
+        qline, qshort = rate_control(P)
+        s.settings_recognized = True
+        s.fingerprinted = True
+        s.speed = f"{fp.preset}  \u2022  {fp.note}"
+        s.speed_short = fp.preset
+        s.quality, s.quality_short = qline, qshort
+        s.tune = "n/a (x264)"
+        return s
+
+    # AV1 and anything unrecognized: no preset table, but still try to pull
+    # a rate-control read out of the settings string on the off chance it's
+    # there (e.g. some AV1 pipelines do echo rc/crf-style fields through).
+    qline, qshort = rate_control(P)
+    if qline:
+        s.quality, s.quality_short = qline, qshort
+    return s
 
 
 def print_summary(path: str, s: Summary) -> None:
     print(f"\u2500\u2500 {path.rsplit('/', 1)[-1]} \u2500\u2500")
-    if not s.has_settings:
-        if s.looks_like_hevc:
-            # It IS HEVC, so it's plausibly an x265 encode -- just distinguish
-            # whether the library tag survived a remux/strip or genuinely
-            # isn't x265 (hardware encoder, other software encoder, etc).
-            if s.looks_like_x265:
-                print("  HEVC/x265 stream detected, but the settings string is missing")
-                print("  (SEI metadata was stripped, likely by a remux)")
-            elif s.encoder:
-                print(f"  HEVC stream, but encoder tag is '{s.encoder}', not x265")
-                print("  (probably a hardware encoder or a different HEVC library)")
-            else:
-                print("  HEVC stream, but no encoder library tag at all")
-                print("  (metadata stripped, or a hardware/closed encoder was used)")
-        else:
-            fmt_note = f" ({s.format})" if s.format else ""
-            print(f"  not an HEVC/x265 stream{fmt_note}")
-        if s.encoder:
-            print(f"  Encoder : {s.encoder}")
+
+    if s.fingerprinted:
+        print(f"  Speed   : {s.speed}")
+        print(f"  Quality : {s.quality}")
+        print(f"  Tune    : {s.tune}")
+        print(f"  Depth   : {s.depth}")
+        print(f"  Encoder : {s.encoder}")
         print()
         return
-    print(f"  Speed   : {s.speed}")
-    print(f"  Quality : {s.quality}")
-    print(f"  Tune    : {s.tune}")
+
+    # No preset fingerprint available -- explain why, then show whatever we do know.
+    if s.family == "other" and s.format.strip().upper() in ("HEVC", "H.265", "H265"):
+        if s.encoder:
+            print(f"  HEVC stream, but encoder tag is '{s.encoder}', not x265")
+            print("  (probably a hardware encoder or a different HEVC library)")
+        elif s.has_settings:
+            print("  HEVC stream with a settings string mediainfo doesn't attribute to x265")
+        else:
+            print("  HEVC stream, but no encoder library tag at all")
+            print("  (metadata stripped, or a hardware/closed encoder was used)")
+    elif s.family == "other" and s.format.strip().upper() in ("AVC", "H.264", "H264"):
+        if s.encoder:
+            print(f"  AVC stream, but encoder tag is '{s.encoder}', not x264")
+            print("  (probably a hardware encoder or a different AVC library)")
+        else:
+            print("  AVC stream, but no encoder library tag at all")
+    elif s.family == "av1":
+        print(f"  AV1 stream (encoder: {s.encoder or 'unknown'})")
+        print("  AV1 encoders don't typically embed a settings string, so there's")
+        print("  no preset to fingerprint -- showing what mediainfo does expose.")
+    elif s.has_settings and s.encoder:
+        print(f"  {s.format or 'Unrecognized'} stream (encoder: {s.encoder}) -- no fingerprint table for this encoder")
+    else:
+        fmt_note = f" ({s.format})" if s.format else ""
+        print(f"  no encoder settings found{fmt_note}")
+
+    if s.encoder:
+        print(f"  Encoder : {s.encoder}")
+    if s.quality:
+        print(f"  Quality : {s.quality}")
     print(f"  Depth   : {s.depth}")
-    print(f"  Encoder : {s.encoder}")
     print()
 
 
 def splice_dump(path: str, s: Summary) -> None:
-    """Equivalent of mediainfo_x265: full dump with the summary spliced in."""
+    """Full mediainfo dump with the summary spliced in above 'Writing library'."""
     lines = mi_full_dump(path)
     directory = path.rsplit("/", 1)[0] if "/" in path else "."
 
@@ -369,15 +507,18 @@ def splice_dump(path: str, s: Summary) -> None:
             print(f"{'Directory':<{pad}} : {directory}")
             continue
 
-        if line.startswith("Writing library") and s.has_settings and s.speed:
+        if line.startswith("Writing library") and (s.fingerprinted or s.quality or s.encoder):
             pad = len(line.split(" : ")[0])
             print()
             print()
             print()
-            print("x265 Re-Encode Info")
-            print(f"{'Speed':<{pad}} : {s.speed}")
-            print(f"{'Quality':<{pad}} : {s.quality}")
-            print(f"{'Tune':<{pad}} : {s.tune}")
+            print("Re-Encode Info")
+            if s.fingerprinted:
+                print(f"{'Speed':<{pad}} : {s.speed}")
+                print(f"{'Quality':<{pad}} : {s.quality}")
+                print(f"{'Tune':<{pad}} : {s.tune}")
+            elif s.quality:
+                print(f"{'Quality':<{pad}} : {s.quality}")
             print(f"{'Depth':<{pad}} : {s.depth}")
             print()
 
@@ -385,32 +526,52 @@ def splice_dump(path: str, s: Summary) -> None:
 
 
 def codec_tag(s: Summary) -> str:
-    if s.looks_like_x265 or s.looks_like_hevc:
+    if s.family == "x265":
         return "h265"
+    if s.family == "x264":
+        return "h264"
+    if s.family == "av1":
+        return "av1"
     fmt = s.format.strip()
     return fmt.lower() if fmt else "unk"
 
 
 def build_tag(s: Summary) -> str:
-    """Build the compact filename tag, e.g. '(h265 12.34 slow CRF22 10bit)'."""
+    """Build the compact filename tag, e.g. '(h265 12.34 slow CRF22 10bit)'.
+    Always includes whatever real info is available -- codec, bitrate,
+    preset+quality when fingerprintable, encoder name otherwise, depth --
+    rather than collapsing to a blank 'unknown' for anything non-x265."""
     parts = [codec_tag(s), s.bitrate_mbps or "?"]
-    if s.has_settings:
-        parts += [s.speed_short, s.quality_short, s.depth_short]
+
+    if s.fingerprinted:
+        parts += [s.speed_short, s.quality_short]
+    elif s.quality_short:
+        parts.append(s.quality_short)
     else:
+        enc = short_encoder(s.encoder)
+        if enc:
+            parts.append(enc)
+
+    if s.depth_short and s.depth_short != "?bit":
+        parts.append(s.depth_short)
+
+    # Only if we truly found nothing else identifying beyond codec+bitrate.
+    if len(parts) == 2:
         parts.append("unknown")
+
     return "(" + " ".join(parts) + ")"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="mediainfo_265",
-        description="Full mediainfo dump with a spliced-in x265 re-encode summary.",
+        description="Full mediainfo dump with a spliced-in x265/x264/AV1 re-encode summary.",
     )
     parser.add_argument("files", nargs="+", help="media file(s) to inspect")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--summary", "-s", action="store_true",
-        help="print only the compact x265 summary (like the original MI_x265), "
+        help="print only the compact encoder summary (like the original MI_x265), "
              "skip the full mediainfo dump",
     )
     mode.add_argument(
